@@ -1,17 +1,27 @@
-import type {
-	Api,
-	AssistantMessage,
-	AssistantMessageEventStream,
-	Model,
-	SimpleStreamOptions,
-	TranscriptContext,
-	Usage,
+import {
+	getCurrentSystemPrompt,
+	getCurrentTools,
+	type Api,
+	type AssistantMessage,
+	type JsonObject,
+	type AssistantMessageEventStream,
+	type Model,
+	type SimpleStreamOptions,
+	type TranscriptContext,
+	type Usage,
 } from "@earendil-works/pi-ai";
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai/compat";
 import type { ExtensionAPI, ProviderModelConfig } from "@earendil-works/pi-coding-agent";
 import { MODELS as DAI_MODELS } from "./models";
 import { solveChallenge } from "./solver";
 import { randomJourneyID, UA } from "./shared";
+import {
+	buildToolInstructions,
+	formatToolCallForPrompt,
+	formatToolResult,
+	getToolCallSyntax,
+	parseAssistantText,
+} from "./toolcall";
 
 const API_BASE_URL = "https://duck.ai/duckchat/v1/";
 const MAX_OUTPUT_TOKENS = 8192;
@@ -172,8 +182,9 @@ function streamDuckAI(
 			stopReason: "pending",
 			timestamp: Date.now(),
 		};
-		let textIndex = -1;
+		let assistantText = "";
 		let finished = false;
+		let stopReason: "stop" | "length" | "toolUse" | "error" | "aborted" = "stop";
 		const reasoningStates = new Map<
 			string,
 			{
@@ -191,7 +202,10 @@ function streamDuckAI(
 			usage: { ...partial.usage, cost: { ...partial.usage.cost } },
 		});
 
-		const finish = (stopReason: "stop" | "error" | "aborted", errorMessage?: string) => {
+		const finish = (
+			finalReason: "stop" | "length" | "toolUse" | "error" | "aborted",
+			errorMessage?: string,
+		) => {
 			if (finished) return;
 			finished = true;
 
@@ -208,35 +222,31 @@ function streamDuckAI(
 				});
 			}
 
-			if (textIndex !== -1) {
-				const block = partial.content[textIndex];
-				if (block?.type === "text") {
-					stream.push({
-						type: "text_end",
-						contentIndex: textIndex,
-						content: block.text,
-						partial: snapshot(),
-					});
-				}
-			}
-
-			partial.stopReason = stopReason;
+			partial.stopReason = finalReason;
 			if (errorMessage) partial.errorMessage = errorMessage;
 			const message = snapshot();
 
-			if (stopReason === "error" || stopReason === "aborted") {
-				stream.push({ type: "error", reason: stopReason, error: message });
+			if (finalReason === "error" || finalReason === "aborted") {
+				stream.push({ type: "error", reason: finalReason, error: message });
 				stream.end(message);
 			} else {
-				stream.push({ type: "done", reason: "stop", message });
+				stream.push({ type: "done", reason: finalReason, message });
 				stream.end(message);
 			}
 		};
 
 		try {
+			const tools = getCurrentTools(context.messages);
+			const systemPrompt = getCurrentSystemPrompt(context.messages);
+			const toolSyntax = getToolCallSyntax(model.id);
+			const additionalInstructions = [systemPrompt, buildToolInstructions(tools, toolSyntax)]
+				.filter((part) => part.length > 0)
+				.join("\n\n");
 			const baseBody = {
 				model: model.id,
-				metadata: {},
+				metadata: additionalInstructions
+					? { customization: { additionalInstructions } }
+					: {},
 				reasoningEffort: options?.reasoning ?? "none",
 				messages: context.messages
 					.map((x) => {
@@ -248,38 +258,56 @@ function streamDuckAI(
 									role: "user",
 									content: x.content,
 								};
-							case "assistant":
+							case "toolResult":
+								return {
+									role: "user",
+									content: [
+										{
+											type: "text",
+											text: formatToolResult(
+												x.toolCallId,
+												x.toolName,
+												x.isError,
+												x.content,
+											),
+										},
+									],
+								};
+							case "assistant": {
+								const parts: Array<Record<string, unknown>> = [];
+								const pushText = (text: string) => {
+									const last = parts.at(-1);
+									if (last?.type === "text" && typeof last.text === "string") {
+										last.text += text;
+									} else {
+										parts.push({ type: "text", text });
+									}
+								};
+								for (const content of x.content) {
+									switch (content.type) {
+										case "toolCall":
+											pushText(formatToolCallForPrompt(content, toolSyntax));
+											break;
+										case "text":
+											pushText(content.text);
+											break;
+										case "thinking": {
+											const reasoning = parseDuckReasoningItem(content.thinkingSignature);
+											if (reasoning) parts.push({ ...reasoning, state: "done" });
+											break;
+										}
+									}
+								}
 								return {
 									role: "assistant",
 									content: "",
-									parts: x.content
-										.map((content) => {
-											switch (content.type) {
-												case "toolCall":
-													return {
-														state: "call",
-														toolArguments: JSON.stringify(content.arguments),
-														toolCallId: content.id,
-														toolName: content.name,
-														type: "tool-invocation",
-													};
-												case "text":
-													return {
-														type: "text",
-														text: content.text,
-													};
-												case "thinking": {
-													const reasoning = parseDuckReasoningItem(content.thinkingSignature);
-													return reasoning ? { ...reasoning, state: "done" } : undefined;
-												}
-											}
-										})
-										.filter((content) => content !== undefined),
+									parts,
 								};
+							}
 						}
 					})
 					.filter((x) => x !== undefined),
-				canUseTools: true,
+				canUseTools: false,
 				canUseApproxLocation: null,
 				canDelegateImageGeneration: null,
 				replySuggestionsVersion: 1,
@@ -319,6 +347,55 @@ function streamDuckAI(
 			const reader = response.body.getReader();
 			const decoder = new TextDecoder();
 			let buffer = "";
+
+			const flushAssistantText = () => {
+				if (!assistantText) return;
+				const segments = parseAssistantText(assistantText, tools, toolSyntax);
+				assistantText = "";
+				for (const segment of segments) {
+					if (segment.type === "text") {
+						if (!segment.text) continue;
+						const contentIndex = partial.content.length;
+						partial.content.push({ type: "text", text: "" });
+						stream.push({ type: "text_start", contentIndex, partial: snapshot() });
+						const block = partial.content[contentIndex];
+						if (block?.type === "text") block.text = segment.text;
+						stream.push({
+							type: "text_delta",
+							contentIndex,
+							delta: segment.text,
+							partial: snapshot(),
+						});
+						stream.push({
+							type: "text_end",
+							contentIndex,
+							content: segment.text,
+							partial: snapshot(),
+						});
+					} else {
+						const toolCall = segment.toolCall;
+						const contentIndex = partial.content.length;
+						const block = {
+							type: "toolCall" as const,
+							id: toolCall.id,
+							name: toolCall.name,
+							arguments: {} as JsonObject,
+						};
+						partial.content.push(block);
+						stream.push({ type: "toolcall_start", contentIndex, partial: snapshot() });
+						const delta = JSON.stringify(toolCall.arguments);
+						block.arguments = toolCall.arguments;
+						stream.push({ type: "toolcall_delta", contentIndex, delta, partial: snapshot() });
+						stream.push({
+							type: "toolcall_end",
+							contentIndex,
+							toolCall: block,
+							partial: snapshot(),
+						});
+						stopReason = "toolUse";
+					}
+				}
+			};
 
 			const getReasoningState = (id: string) => {
 				let state = reasoningStates.get(id);
@@ -446,19 +523,26 @@ function streamDuckAI(
 
 			async function handleEvent(message: { event: string; data: string }) {
 				if (message.data === "[DONE]") {
-					finish("stop");
+					flushAssistantText();
+					finish(stopReason);
 					return;
 				}
 				if (message.data.startsWith("[CHAT_TITLE:")) {
 					return;
 				}
+				const trimmedData = message.data.trim();
+				if (!trimmedData.startsWith("{") && !trimmedData.startsWith("[")) {
+					return;
+				}
 
-				const payload = JSON.parse(message.data);
+				const payload = JSON.parse(trimmedData);
 				await options?.onProviderStreamEvent?.(payload, model);
 
 				if (payload?.action === "error") {
 					throw new Error(payload.type ?? payload.message ?? "duck.ai stream error");
 				}
+				if (typeof payload?.id === "string") partial.responseId = payload.id;
+				if (typeof payload?.model === "string") partial.responseModel = payload.model;
 				if (payload?.role === "reasoning") {
 					handleReasoningEvent(payload);
 					return;
@@ -466,25 +550,7 @@ function streamDuckAI(
 				if (typeof payload?.message !== "string" || payload.message.length === 0) {
 					return;
 				}
-
-				if (textIndex === -1) {
-					textIndex = partial.content.length;
-					partial.content.push({ type: "text", text: "" });
-					stream.push({ type: "text_start", contentIndex: textIndex, partial: snapshot() });
-				}
-				const block = partial.content[textIndex];
-				if (block?.type === "text") {
-					block.text += payload.message;
-				}
-				if (typeof payload.id === "string") partial.responseId = payload.id;
-				if (typeof payload.model === "string") partial.responseModel = payload.model;
-
-				stream.push({
-					type: "text_delta",
-					contentIndex: textIndex,
-					delta: payload.message,
-					partial: snapshot(),
-				});
+				assistantText += payload.message;
 			}
 
 			async function dispatch(block: string) {
@@ -520,7 +586,10 @@ function streamDuckAI(
 
 				if (done) {
 					if (buffer && !finished) await dispatch(buffer);
-					finish("stop");
+					if (!finished) {
+						flushAssistantText();
+						finish(stopReason);
+					}
 					break;
 				}
 			}
