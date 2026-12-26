@@ -10,12 +10,12 @@
     "lint:fix": "oxlint --write src/"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "^1.9.1",
+    "@earendil-works/pi-ai": "^1.12.0",
     "jsdom": "^31.3.0",
     "undici": "^8.14.1"
   },
   "devDependencies": {
-    "@earendil-works/pi-coding-agent": "^1.9.1",
+    "@earendil-works/pi-coding-agent": "^1.12.0",
     "@types/bun": "latest",
     "@types/jsdom": "^30.0.0",
     "oxfmt": "^0.82.0",

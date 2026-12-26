@@ -1,5 +1,6 @@
 import { JSDOM } from "jsdom";
 import { randomInt } from "node:crypto";
+import { getChallenge, randomJourneyID } from "./shared";
 
 const ELEMENT_GETTERS_TO_SPOOF = ["offsetWidth", "offsetHeight", "scrollHeight"] as const;
 
@@ -42,6 +43,24 @@ export async function solve(code: string) {
 		},
 	);
 	const frame = jd.window.frames[0]!;
+	const iframe = jd.window.document.querySelector<HTMLIFrameElement>("#jsa");
+	if (iframe?.contentDocument) {
+		const meta = iframe.contentDocument.createElement("meta");
+		meta.setAttribute("http-equiv", "Content-Security-Policy");
+		meta.setAttribute("content", "default-src 'none'; script-src 'unsafe-inline';");
+		iframe.contentDocument.head.appendChild(meta);
+	}
+	// These globals are injected by duck.ai's server-rendered page in a real browser.
+	Object.defineProperty(jd.window, "__DDG_BE_VERSION__", {
+		value: "serp_20261225_041050_ET",
+		configurable: true,
+		writable: true,
+	});
+	Object.defineProperty(jd.window, "__DDG_FE_CHAT_HASH__", {
+		value: "a1500f315fa3700f22e5729088bfffbc0463c7c7",
+		configurable: true,
+		writable: true,
+	});
 	const proto = frame.window.HTMLElement.prototype;
 	const origCR = proto.getBoundingClientRect;
 	proto.getBoundingClientRect = new Proxy(origCR, {
@@ -70,4 +89,7 @@ export async function solve(code: string) {
 		});
 	}
 	return frame.window.eval(code);
+}
+export function solveChallenge(journeyID = randomJourneyID()) {
+	return getChallenge(journeyID).then(solve);
 }
