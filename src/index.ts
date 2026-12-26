@@ -112,6 +112,47 @@ function emptyUsage(): Usage {
 	};
 }
 
+type DuckReasoningItem = {
+	type: "reasoning";
+	id: string;
+	summaryText: string[];
+	encryptedText?: string;
+	sourceUpstreamId?: string;
+	sourceModelId?: string;
+	redacted?: boolean;
+};
+
+function parseDuckReasoningItem(signature: string | undefined): DuckReasoningItem | undefined {
+	if (!signature) return undefined;
+	try {
+		const item = JSON.parse(signature) as Partial<DuckReasoningItem>;
+		if (item.type !== "reasoning" || !Array.isArray(item.summaryText)) return undefined;
+		return {
+			type: "reasoning",
+			id: typeof item.id === "string" ? item.id : "",
+			summaryText: item.summaryText.filter((part): part is string => typeof part === "string"),
+			...(typeof item.encryptedText === "string" ? { encryptedText: item.encryptedText } : {}),
+			...(typeof item.sourceUpstreamId === "string" ? { sourceUpstreamId: item.sourceUpstreamId } : {}),
+			...(typeof item.sourceModelId === "string" ? { sourceModelId: item.sourceModelId } : {}),
+			...(typeof item.redacted === "boolean" ? { redacted: item.redacted } : {}),
+		};
+	} catch {
+		return undefined;
+	}
+}
+
+function normalizeSummaryText(value: unknown): string[] {
+	if (typeof value === "string") return [value];
+	if (!Array.isArray(value)) return [];
+	return value
+		.map((part) => {
+			if (typeof part === "string") return part;
+			if (part && typeof part === "object" && "text" in part && typeof part.text === "string") return part.text;
+			return "";
+		})
+		.filter((part) => part.length > 0);
+}
+
 function streamDuckAI(
 	model: Model<Api>,
 	context: TranscriptContext,
@@ -133,6 +174,16 @@ function streamDuckAI(
 		};
 		let textIndex = -1;
 		let finished = false;
+		const reasoningStates = new Map<
+			string,
+			{
+				contentIndex: number;
+				parts: Map<number, string>;
+				rendered: string;
+				closed: boolean;
+			}
+		>();
+		let syntheticReasoningCounter = 0;
 
 		const snapshot = (): AssistantMessage => ({
 			...partial,
@@ -143,6 +194,19 @@ function streamDuckAI(
 		const finish = (stopReason: "stop" | "error" | "aborted", errorMessage?: string) => {
 			if (finished) return;
 			finished = true;
+
+			for (const state of [...reasoningStates.values()].sort((a, b) => a.contentIndex - b.contentIndex)) {
+				if (state.closed) continue;
+				const block = partial.content[state.contentIndex];
+				if (block?.type !== "thinking") continue;
+				state.closed = true;
+				stream.push({
+					type: "thinking_end",
+					contentIndex: state.contentIndex,
+					content: block.thinking,
+					partial: snapshot(),
+				});
+			}
 
 			if (textIndex !== -1) {
 				const block = partial.content[textIndex];
@@ -187,25 +251,30 @@ function streamDuckAI(
 							case "assistant":
 								return {
 									role: "assistant",
-									content: x.content.map((content) => {
-										switch (content.type) {
-											case "toolCall":
-												return {
-													state: "call",
-													toolArguments: JSON.stringify(content.arguments),
-													toolCallId: content.id,
-													toolName: content.name,
-													type: "tool-invocation",
-												};
-											case "text":
-												return {
-													type: "text",
-													text: content.text,
-												};
-											case "thinking":
-												return;
-										}
-									}),
+									content: "",
+									parts: x.content
+										.map((content) => {
+											switch (content.type) {
+												case "toolCall":
+													return {
+														state: "call",
+														toolArguments: JSON.stringify(content.arguments),
+														toolCallId: content.id,
+														toolName: content.name,
+														type: "tool-invocation",
+													};
+												case "text":
+													return {
+														type: "text",
+														text: content.text,
+													};
+												case "thinking": {
+													const reasoning = parseDuckReasoningItem(content.thinkingSignature);
+													return reasoning ? { ...reasoning, state: "done" } : undefined;
+												}
+											}
+										})
+										.filter((content) => content !== undefined),
 								};
 						}
 					})
@@ -251,6 +320,130 @@ function streamDuckAI(
 			const decoder = new TextDecoder();
 			let buffer = "";
 
+			const getReasoningState = (id: string) => {
+				let state = reasoningStates.get(id);
+				if (!state) {
+					const contentIndex = partial.content.length;
+					partial.content.push({ type: "thinking", thinking: "" });
+					state = { contentIndex, parts: new Map(), rendered: "", closed: false };
+					reasoningStates.set(id, state);
+					stream.push({ type: "thinking_start", contentIndex, partial: snapshot() });
+				}
+				return state;
+			};
+
+			const updateReasoningText = (
+				state: { contentIndex: number; parts: Map<number, string>; rendered: string; closed: boolean },
+				nextText: string,
+			) => {
+				if (state.closed) return;
+				const block = partial.content[state.contentIndex];
+				if (block?.type !== "thinking" || nextText === state.rendered) return;
+
+				if (nextText.startsWith(state.rendered)) {
+					const delta = nextText.slice(state.rendered.length);
+					block.thinking = nextText;
+					state.rendered = nextText;
+					if (delta) {
+						stream.push({
+							type: "thinking_delta",
+							contentIndex: state.contentIndex,
+							delta,
+							partial: snapshot(),
+						});
+					}
+				} else {
+					block.thinking = nextText;
+					state.rendered = nextText;
+					stream.push({
+						type: "thinking_delta",
+						contentIndex: state.contentIndex,
+						delta: nextText,
+						partial: snapshot(),
+					});
+				}
+			};
+
+			const renderReasoningParts = (parts: Map<number, string>) =>
+				[...parts.entries()]
+					.sort((a, b) => a[0] - b[0])
+					.map(([, text]) => text)
+					.filter((text) => text.length > 0)
+					.join("\n\n");
+
+			function handleReasoningEvent(payload: any) {
+				const stateName = typeof payload.state === "string" ? payload.state : "done";
+				const reasoningId =
+					typeof payload.id === "string" && payload.id.length > 0
+						? payload.id
+						: stateName === "done"
+							? `reasoning-${syntheticReasoningCounter++}`
+							: "__reasoning__";
+
+				if (stateName === "done") {
+					const state = getReasoningState(reasoningId);
+					if (state.closed) return;
+
+					const summaryText = normalizeSummaryText(payload.summaryText);
+					const finalText = summaryText.length > 0 ? summaryText.join("\n\n") : state.rendered;
+					updateReasoningText(state, finalText);
+
+					const block = partial.content[state.contentIndex];
+					if (block?.type !== "thinking") return;
+
+					const item: DuckReasoningItem = {
+						type: "reasoning",
+						id: reasoningId,
+						summaryText,
+						...(typeof payload.encryptedText === "string" ? { encryptedText: payload.encryptedText } : {}),
+						...(typeof payload.sourceUpstreamId === "string"
+							? { sourceUpstreamId: payload.sourceUpstreamId }
+							: {}),
+						...(typeof payload.sourceModelId === "string" ? { sourceModelId: payload.sourceModelId } : {}),
+						...(typeof payload.redacted === "boolean" ? { redacted: payload.redacted } : {}),
+					};
+
+					block.thinking = finalText;
+					block.thinkingSignature = JSON.stringify(item);
+					if (payload.redacted === true) block.redacted = true;
+					state.rendered = finalText;
+					state.closed = true;
+					stream.push({
+						type: "thinking_end",
+						contentIndex: state.contentIndex,
+						content: block.thinking,
+						partial: snapshot(),
+					});
+					return;
+				}
+
+				const state = getReasoningState(reasoningId);
+				if (state.closed) return;
+				const partIndex = typeof payload.partIndex === "number" ? payload.partIndex : 0;
+				const text = typeof payload.text === "string" ? payload.text : "";
+
+				switch (stateName) {
+					case "text-delta":
+						if (!text) return;
+						state.parts.set(partIndex, (state.parts.get(partIndex) ?? "") + text);
+						break;
+					case "part-start":
+						if (!state.parts.has(partIndex)) state.parts.set(partIndex, text);
+						break;
+					case "progress":
+						state.parts.set(partIndex, text);
+						break;
+					case "text-done":
+					case "part-end":
+						if (!state.parts.has(partIndex) && text) state.parts.set(partIndex, text);
+						break;
+					default:
+						return;
+				}
+
+				updateReasoningText(state, renderReasoningParts(state.parts));
+			}
+
 			async function handleEvent(message: { event: string; data: string }) {
 				if (message.data === "[DONE]") {
 					finish("stop");
@@ -265,6 +458,10 @@ function streamDuckAI(
 
 				if (payload?.action === "error") {
 					throw new Error(payload.type ?? payload.message ?? "duck.ai stream error");
+				}
+				if (payload?.role === "reasoning") {
+					handleReasoningEvent(payload);
+					return;
 				}
 				if (typeof payload?.message !== "string" || payload.message.length === 0) {
 					return;
